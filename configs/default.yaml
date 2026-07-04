@@ -1,0 +1,8 @@
+model: Qwen/Qwen3.6-35B-A3B
+max_workers: 4
+knn_k: 41
+llm_low_confidence_threshold: 0.78
+llm_every_record: true
+llm_update_labels: false
+request_timeout_sec: 180
+cache_path: outputs/llm_cache.jsonl

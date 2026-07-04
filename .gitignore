@@ -1,0 +1,40 @@
+# Environment files (keeps API keys safe)
+.env
+.env.*
+!.env.example
+
+# Outputs
+outputs/*.jsonl
+outputs/llm_cache.jsonl
+
+# Python cache & build
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Python Virtual Environments
+.venv/
+venv/
+env/
+
+# Editor & IDE settings
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+
+# System files
+.DS_Store
+Thumbs.db
+
+
