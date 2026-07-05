@@ -5,6 +5,7 @@
 
 # Outputs
 outputs/*.jsonl
+!outputs/test_predictions.jsonl
 outputs/llm_cache.jsonl
 
 # Python cache & build
@@ -36,5 +37,4 @@ env/
 # System files
 .DS_Store
 Thumbs.db
-
 

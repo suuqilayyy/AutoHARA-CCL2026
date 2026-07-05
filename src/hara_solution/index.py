@@ -84,11 +84,13 @@ class TrainingIndex:
 
     def road_subtype(self, inp: dict[str, Any], neighbors: list[dict[str, Any]] | None = None) -> str:
         if neighbors:
-            local = Counter(
-                extract_road_subtype(row["input"], row["output"].get("hazardous event", ""))
-                for row in neighbors
-            )
-            local.pop("", None)
+            local: Counter[str] = Counter()
+            for rank, row in enumerate(neighbors):
+                subtype = extract_road_subtype(row["input"], row["output"].get("hazardous event", ""))
+                if not subtype:
+                    continue
+                distance = feature_distance(inp, row["input"])
+                local[subtype] += 1.0 / (1.0 + distance + rank * 0.03)
             if local:
                 return stable_majority(local, default="")
         keys = [subtype_key(inp), inp.get("Road Layout", ""), "__global__"]

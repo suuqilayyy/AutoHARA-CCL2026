@@ -41,14 +41,14 @@ API 配置放在 `.env.local`，不要提交该文件。默认模型在 `configs
 
 ```text
 Random held-out rows:
-  average accuracy: 94.71%
-  average weighted-F1(E/S/C/ASIL): 94.69%
-  FTTI MAE: 27.97
+  average accuracy: 94.66%
+  average weighted-F1(E/S/C/ASIL): 94.64%
+  FTTI MAE: 28.25
 
 Held-out input combinations:
-  average accuracy: 92.52%
-  average weighted-F1(E/S/C/ASIL): 92.66%
-  FTTI MAE: 60.41
+  average accuracy: 93.54%
+  average weighted-F1(E/S/C/ASIL): 93.58%
+  FTTI MAE: 42.97
 ```
 
 官方隐藏 test 分数只能由平台评测得到；这里的五折结果用于本地调参与稳定性比较。
