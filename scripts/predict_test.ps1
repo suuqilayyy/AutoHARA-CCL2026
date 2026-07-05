@@ -6,6 +6,7 @@ param(
   [switch]$OnlyLowConfidenceLLM,
   [switch]$AllowLLMLabelUpdates,
   [string]$KnowledgeBase = "knowledge_base\knowledge_base.jsonl",
+  [string]$ReflectionBase = "knowledge_base\mistake_reflections.jsonl",
   [switch]$Force
 )
 
@@ -19,7 +20,8 @@ $argsList = @(
   "--input", (Join-Path $root "..\test.json"),
   "--output", (Join-Path $root $Output),
   "--config", (Join-Path $root "configs\default.yaml"),
-  "--knowledge-base", (Join-Path $root $KnowledgeBase)
+  "--knowledge-base", (Join-Path $root $KnowledgeBase),
+  "--reflection-base", (Join-Path $root $ReflectionBase)
 )
 
 if ($StrictOutputOnly) { $argsList += "--strict-output-only" }

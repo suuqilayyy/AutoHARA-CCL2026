@@ -10,7 +10,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class Config:
-    model: str = "Qwen/Qwen3.6-35B-A3B"
+    model: str = "Qwen/Qwen3.6-27B"
     max_workers: int = 4
     knn_k: int = 41
     llm_low_confidence_threshold: float = 0.78

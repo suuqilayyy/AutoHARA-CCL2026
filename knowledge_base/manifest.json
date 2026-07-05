@@ -1,7 +1,21 @@
 {
   "source": "train.json only",
   "train_records": 1600,
-  "entry_count": 215,
+  "entry_count": 2189,
+  "target_inputs": [
+    {
+      "path": "..\\val.json",
+      "dataset_name": "val",
+      "records": 400,
+      "entries": 400
+    },
+    {
+      "path": "..\\test.json",
+      "dataset_name": "test",
+      "records": 1000,
+      "entries": 1000
+    }
+  ],
   "output": "knowledge_base\\knowledge_base.jsonl",
-  "note": "No val/test labels are used. This KB contains rules, statistics, and representative train cases for retrieval-augmented HARA reasoning."
+  "note": "No val/test labels are used. Optional target-specific entries use only public input fields to precompute similar train cases."
 }

@@ -1,0 +1,45 @@
+{
+  "error_count": 345,
+  "by_field": {
+    "FTTI": 158,
+    "Exposure or Frequency 'E'": 149,
+    "Control ability 'C'": 118,
+    "Resulting A SIL": 115,
+    "Severity 'S'": 58
+  },
+  "by_split": {
+    "group": 345
+  },
+  "by_bucket_top20": {
+    "城市道路|机动车|greater_than_safe": 86,
+    "城市道路|机动车|less_than_safe": 81,
+    "城市道路|弱势交通参与者|greater_than_safe": 26,
+    "停车场道路|弱势交通参与者|cross_lane": 25,
+    "停车场道路|机动车|cross_lane": 22,
+    "城市道路|弱势交通参与者|less_than_safe": 18,
+    "停车场道路|弱势交通参与者|greater_than_safe": 18,
+    "停车场道路|机动车|greater_than_safe": 18,
+    "停车场道路|机动车|less_than_safe": 12,
+    "城市道路|弱势交通参与者|cross_lane": 11,
+    "停车场道路|弱势交通参与者|less_than_safe": 10,
+    "城市道路|机动车|cross_lane": 7,
+    "高速公路|机动车|greater_than_safe": 6,
+    "高速公路|机动车|less_than_safe": 5
+  },
+  "by_pattern_top20": {
+    "Exposure or Frequency 'E'": 110,
+    "Control ability 'C'+FTTI+Resulting A SIL": 70,
+    "FTTI": 50,
+    "Severity 'S'": 40,
+    "Exposure or Frequency 'E'+FTTI+Resulting A SIL": 21,
+    "Control ability 'C'": 15,
+    "Control ability 'C'+Exposure or Frequency 'E'+FTTI+Resulting A SIL": 9,
+    "Control ability 'C'+Severity 'S'": 9,
+    "Control ability 'C'+FTTI+Resulting A SIL+Severity 'S'": 7,
+    "Control ability 'C'+Exposure or Frequency 'E'": 6,
+    "Exposure or Frequency 'E'+Resulting A SIL": 3,
+    "Control ability 'C'+Resulting A SIL": 2,
+    "Resulting A SIL+Severity 'S'": 2,
+    "FTTI+Resulting A SIL": 1
+  }
+}

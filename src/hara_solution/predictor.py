@@ -45,15 +45,28 @@ class HaraPredictor:
         output.update(risk.values)
         subtype = self.index.road_subtype(inp, vote.neighbors)
         output["hazardous event"] = hazardous_event(inp, subtype)
+        output = normalize_output(
+            inp,
+            output,
+            asil_lookup=self.asil_lookup,
+            ftti_fallback=self.index.ftti_fallback(record),
+        )
 
         if self._should_use_llm(risk.confidence):
-            knowledge = self.knowledge_retriever.retrieve(inp) if self.knowledge_retriever else []
-            llm_result = self.llm_client.adjudicate(  # type: ignore[union-attr]
-                inp=inp,
-                candidates=risk.candidates,
-                current=output,
-                knowledge=knowledge,
-            )
+            knowledge = self.knowledge_retriever.retrieve(inp, record_id=str(record.get("id", ""))) if self.knowledge_retriever else []
+            if self.llm_update_labels:
+                llm_result = self.llm_client.adjudicate(  # type: ignore[union-attr]
+                    inp=inp,
+                    candidates=risk.candidates,
+                    current=output,
+                    knowledge=knowledge,
+                )
+            else:
+                llm_result = self.llm_client.reason(  # type: ignore[union-attr]
+                    inp=inp,
+                    current=output,
+                    knowledge=knowledge,
+                )
             if llm_result:
                 if self.llm_update_labels:
                     for field in RISK_FIELDS:

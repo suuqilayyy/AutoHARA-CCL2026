@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -37,6 +38,44 @@ class LLMClient:
     def available(self) -> bool:
         return bool(self.base_url)
 
+    def reason(
+        self,
+        *,
+        inp: dict[str, Any],
+        current: dict[str, str],
+        knowledge: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        prompt_key = json.dumps(
+            {
+                "mode": "reason",
+                "prompt_version": "reason_v5_rag_reflection_public_rationale",
+                "model": self.model,
+                "input": inp,
+                "current": current,
+                "knowledge": knowledge or [],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        key = self._cache_key(prompt_key)
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        parsed = None
+        for attempt in range(3):
+            parsed = self._post_reasoning_only(inp=inp, current=current, knowledge=knowledge or [])
+            if parsed:
+                break
+            time.sleep(1.5 * (attempt + 1))
+        if not parsed:
+            return None
+        with self._lock:
+            self._cache[key] = parsed
+            self._append_cache(key, parsed)
+        return parsed
+
     def adjudicate(
         self,
         *,
@@ -63,7 +102,8 @@ class LLMClient:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
-            "max_tokens": 5000,
+            "max_tokens": 1200,
+            "enable_thinking": False,
         }
         parsed = None
         for attempt in range(3):
@@ -89,6 +129,71 @@ class LLMClient:
             self._cache[key] = cleaned
             self._append_cache(key, cleaned)
         return cleaned
+
+    def reflect_mistake(self, error_row: dict[str, Any]) -> str | None:
+        """Create a short public reflection from one cross-val mistake."""
+
+        if not self.available:
+            return None
+        prompt_key = json.dumps(
+            {
+                "mode": "reflect_mistake",
+                "prompt_version": "reflect_v4_executable_rule_guard",
+                "model": self.model,
+                "error": error_row,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        key = self._cache_key(prompt_key)
+        with self._lock:
+            if key in self._cache:
+                return str(self._cache[key].get("reflection", "")).strip() or None
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是汽车功能安全HARA错误分析助手。只输出一句中文公开错误反思，"
+                        "不要输出隐藏思维链、编号步骤、JSON或无关寒暄。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "下面是一条训练集五折交叉验证中的误判案例。"
+                        "请解释为什么预测值错、真值更合理，并提炼成遇到相似场景时可检索使用、可转成代码特征或权重的反思规则。"
+                        "必须具体提到错的字段和值，但不要改写真值标签。"
+                        "注意：C=0表示控制或规避能力强，不是无控制能力；C=1表示仍有一定控制余量；"
+                        "C=2表示控制难度较高；C=3表示极难控制；C=/表示不适用。"
+                        "不要用“无控制能力、完全失控、不可控、无法控制”描述C=0。"
+                        "FTTI按标签原样写，例如FTTI=>900或FTTI=/，不要添加秒、毫秒、ms等单位。\n"
+                        f"误判案例：{json.dumps(error_row, ensure_ascii=False)}"
+                    ),
+                },
+            ],
+            "temperature": 0.0,
+            "max_tokens": 320,
+            "enable_thinking": False,
+        }
+        parsed = None
+        for attempt in range(3):
+            try:
+                parsed = sanitize_reasoning(self._post_chat_content(payload))
+                break
+            except (error.URLError, TimeoutError, ConnectionError, OSError):
+                if attempt == 2:
+                    return None
+                time.sleep(1.5 * (attempt + 1))
+        if not parsed:
+            return None
+        value = {"reflection": parsed}
+        with self._lock:
+            self._cache[key] = value
+            self._append_cache(key, value)
+        return parsed
 
     def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         content = self._post_chat_content(payload)
@@ -122,25 +227,33 @@ class LLMClient:
             "messages": [
                 {
                     "role": "system",
-                    "content": "你是汽车功能安全HARA评估助手。只输出一到两句中文公开推理摘要。",
+                    "content": (
+                        "你是汽车功能安全HARA评估助手。只输出中文公开推理过程摘要，"
+                        "不要输出JSON、项目符号、隐藏思维链或逐步内心推理。"
+                    ),
                 },
                 {
                     "role": "user",
                     "content": (
-                        "根据输入场景和已校准风险标签，写一到两句可公开的推理摘要。"
-                        "不要输出JSON、不要输出隐藏思维链。\n"
+                        "根据输入场景、已校准风险标签和检索知识，写2到3句可公开的模型推理过程。\n"
+                        "第1句：沿用已校准标签中的 hazardous event，概括道路、运动状态、速度/距离、交通参与者，以及追尾或侧撞等危害事件；不要创造新道路子类型、天气或路面信息。\n"
+                        "第2句：结合检索知识中的相似案例、统计规则、控制能力/FTTI专门统计或历史Reflection，说明为什么采用当前风险标签；如果检索知识含历史反思，只概括其可公开结论。\n"
+                        "最后一句必须原样写出 E=、S=、C=、ASIL=、FTTI= 五个标签，标签只能使用“已校准标签”里的值，不得改写或新增。\n"
+                        "FTTI按原样写，例如 FTTI=>900 或 FTTI=/，不要添加“秒、毫秒、ms”等单位。"
+                        "C=0表示通常具备较强控制或规避能力；C=1表示仍有一定控制余量；C=2表示控制难度较高；C=3表示极难控制；C=/表示不适用。\n"
                         f"输入场景：{json.dumps(inp, ensure_ascii=False)}\n"
                         f"已校准标签：{json.dumps(current, ensure_ascii=False)}\n"
                         f"检索知识：{format_knowledge(knowledge)}"
                     ),
                 },
             ],
-            "temperature": 0.1,
-            "max_tokens": 2000,
+            "temperature": 0.0,
+            "max_tokens": 700,
+            "enable_thinking": False,
         }
         try:
             content = self._post_chat_content(payload)
-        except (error.URLError, TimeoutError):
+        except (error.URLError, TimeoutError, ConnectionError, OSError):
             return None
         content = sanitize_reasoning(content)
         if not content:
@@ -177,8 +290,10 @@ def build_prompt(
     knowledge: list[dict[str, Any]] | None = None,
 ) -> str:
     return (
-        "请根据输入场景在候选标签中选择风险参数，并写一段可公开的简洁推理摘要。\n"
-        "不要输出隐藏思维链，不要输出候选集合外的标签。\n"
+        "你是HARA标签复核器。请根据输入场景、当前检索预测、候选标签概率和RAG检索知识，在候选标签中选择风险参数，并写一段可公开的简洁推理摘要。\n"
+        "原则：优先保持当前检索预测；只有当相似案例、统计规则或历史Reflection明确支持调整时才改标签。"
+        "不要输出隐藏思维链，不要输出候选集合外的标签。"
+        "注意：C=0表示通常可控或易规避，不要解释成无法控制；C=1/2/3表示控制难度逐步升高。FTTI按候选原样输出，不添加单位。\n"
         f"输入场景：{json.dumps(inp, ensure_ascii=False)}\n"
         f"当前检索预测：{json.dumps(current, ensure_ascii=False)}\n"
         f"候选标签及概率：{json.dumps(candidates, ensure_ascii=False)}\n"
@@ -193,12 +308,12 @@ def format_knowledge(knowledge: list[dict[str, Any]]) -> str:
     if not knowledge:
         return "无额外检索知识。"
     lines = []
-    for entry in knowledge[:8]:
+    for entry in knowledge[:10]:
         entry_id = entry.get("id", "")
         title = entry.get("title", "")
         content = str(entry.get("content", ""))
-        if len(content) > 360:
-            content = content[:360].rstrip() + "..."
+        if len(content) > 420:
+            content = content[:420].rstrip() + "..."
         lines.append(f"[{entry_id}] {title}: {content}")
     return "\n".join(lines)
 
@@ -221,8 +336,9 @@ def sanitize_reasoning(text: str) -> str:
     if text.lower().startswith("json"):
         text = text[4:].strip()
     text = " ".join(text.split())
-    if len(text) > 260:
-        text = text[:260].rstrip() + "..."
+    text = re.sub(r"(FTTI[^，。；]*?\d+)\s*(?:ms|毫秒|秒)", r"\1", text, flags=re.IGNORECASE)
+    if len(text) > 520:
+        text = text[:520].rstrip() + "..."
     return text
 
 

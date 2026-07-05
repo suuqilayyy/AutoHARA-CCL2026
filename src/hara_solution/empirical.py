@@ -34,6 +34,12 @@ class EmpiricalRiskModel:
 
     PROJECTION_NAMES = [
         "full",
+        "road_near_man_relkind_dist_ego_other",
+        "road_near_man_relkind_dist_ego",
+        "road_near_relkind_dist_ego_other",
+        "near_man_relkind_dist_ego_other",
+        "road_near_man_other",
+        "road_near_relkind_dist",
         "road_near_rel_ego_other",
         "road_rel_ego_other",
         "near_rel_ego_other",
@@ -47,6 +53,10 @@ class EmpiricalRiskModel:
 
     DEFAULT_WEIGHTS = [
         ("full", 20.0),
+        ("road_near_man_relkind_dist_ego_other", 1.0),
+        ("road_near_man_relkind_dist_ego", 1.0),
+        ("road_near_relkind_dist_ego_other", 1.0),
+        ("near_man_relkind_dist_ego_other", 1.0),
         ("road_near_rel_ego_other", 5.0),
         ("road_rel_ego_other", 4.0),
         ("near_rel_ego_other", 4.0),
@@ -62,6 +72,10 @@ class EmpiricalRiskModel:
         E_FIELD: DEFAULT_WEIGHTS,
         S_FIELD: [
             ("full", 5.0),
+            ("road_near_man_relkind_dist_ego_other", 7.0),
+            ("road_near_man_relkind_dist_ego", 7.0),
+            ("road_near_relkind_dist_ego_other", 7.0),
+            ("near_man_relkind_dist_ego_other", 7.0),
             ("road_near_rel_ego_other", 5.0),
             ("road_rel_ego_other", 4.0),
             ("near_rel_ego_other", 4.0),
@@ -74,6 +88,7 @@ class EmpiricalRiskModel:
         ],
         C_FIELD: [
             ("full", 10.0),
+            ("road_near_man_other", 1.0),
             ("road_near_rel_ego_other", 8.0),
             ("road_rel_ego_other", 7.0),
             ("near_rel_ego_other", 7.0),
@@ -119,6 +134,23 @@ class EmpiricalRiskModel:
                 for name in self.PROJECTION_NAMES:
                     self.maps[field][name][self.projections[name](inp)][label] += 1
         self.asil_lookup = build_asil_lookup(train_records)
+        self.exact_votes: dict[tuple[str, ...], dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
+        self.exact_outputs: dict[tuple[str, ...], list[dict[str, str]]] = defaultdict(list)
+        self.calibration_votes: dict[str, dict[tuple[Any, ...], Counter[str]]] = {
+            S_FIELD: defaultdict(Counter),
+            C_FIELD: defaultdict(Counter),
+        }
+        for row in train_records:
+            key = input_key(row)
+            self.exact_outputs[key].append({field: str(row["output"][field]) for field in RISK_FIELDS})
+            for field in RISK_FIELDS:
+                self.exact_votes[key][field][str(row["output"][field])] += 1
+            self.calibration_votes[S_FIELD][self.projections["road_near_relkind_dist"](row["input"])][
+                str(row["output"][S_FIELD])
+            ] += 1
+            self.calibration_votes[C_FIELD][self.projections["near_man_relkind_dist_ego_other"](row["input"])][
+                str(row["output"][C_FIELD])
+            ] += 1
 
     def predict(self, inp: dict[str, Any]) -> EmpiricalResult:
         values: dict[str, str] = {}
@@ -130,6 +162,9 @@ class EmpiricalRiskModel:
             values[field] = ranked[0][0]
             candidates[field] = ranked[:5]
             confidences.append(ranked[0][1])
+
+        self.apply_exact_calibration(inp, values, candidates)
+        self.apply_high_confidence_calibration(inp, values, candidates)
 
         esc = (values[E_FIELD], values[S_FIELD], values[C_FIELD])
         if esc in self.asil_lookup:
@@ -148,7 +183,7 @@ class EmpiricalRiskModel:
             confidences.append(1.0)
         else:
             ranked = self.rank_field(inp, "FTTI")
-            values["FTTI"] = ranked[0][0]
+            values["FTTI"] = ftti_expected_label(ranked) or ranked[0][0]
             candidates["FTTI"] = ranked[:5]
             confidences.append(ranked[0][1])
 
@@ -157,6 +192,70 @@ class EmpiricalRiskModel:
             candidates=candidates,
             confidence=sum(confidences) / len(confidences),
         )
+
+    def apply_high_confidence_calibration(
+        self,
+        inp: dict[str, Any],
+        values: dict[str, str],
+        candidates: dict[str, list[tuple[str, float]]],
+    ) -> None:
+        """Override only train-supported buckets that improved group CV."""
+
+        s_counter = self.calibration_votes[S_FIELD].get(self.projections["road_near_relkind_dist"](inp), Counter())
+        label = confident_label(s_counter, min_count=5, min_ratio=0.85)
+        if label is not None:
+            values[S_FIELD] = label
+            candidates[S_FIELD] = ranked_counter(s_counter)
+
+        if not self.exact_votes.get(input_key(inp)):
+            c_counter = self.calibration_votes[C_FIELD].get(
+                self.projections["near_man_relkind_dist_ego_other"](inp),
+                Counter(),
+            )
+            label = confident_label(c_counter, min_count=4, min_ratio=0.95)
+            if label is not None:
+                values[C_FIELD] = label
+                candidates[C_FIELD] = ranked_counter(c_counter)
+
+    def apply_exact_calibration(
+        self,
+        inp: dict[str, Any],
+        values: dict[str, str],
+        candidates: dict[str, list[tuple[str, float]]],
+    ) -> None:
+        """Use exact input duplicates only for fields that improved local CV."""
+
+        votes = self.exact_votes.get(input_key(inp))
+        if not votes:
+            return
+        c_votes = votes.get(C_FIELD)
+        if c_votes:
+            label = stable_majority(c_votes)
+            values[C_FIELD] = label
+            candidates[C_FIELD] = ranked_counter(c_votes)
+
+    def apply_exact_ftti_calibration(
+        self,
+        inp: dict[str, Any],
+        values: dict[str, str],
+        candidates: dict[str, list[tuple[str, float]]],
+    ) -> None:
+        votes = self.exact_votes.get(input_key(inp))
+        if not votes or values.get(ASIL_FIELD) == "QM":
+            return
+        exact_outputs = self.exact_outputs.get(input_key(inp), [])
+        ftti_votes = Counter(
+            row["FTTI"]
+            for row in exact_outputs
+            if row.get(ASIL_FIELD) == values.get(ASIL_FIELD) and row.get("FTTI") != "/"
+        )
+        if not ftti_votes:
+            ftti_votes = Counter(row["FTTI"] for row in exact_outputs if row.get("FTTI") != "/")
+        if not ftti_votes:
+            return
+        label = stable_majority(ftti_votes)
+        values["FTTI"] = label
+        candidates["FTTI"] = ranked_counter(ftti_votes)
 
     def rank_field(self, inp: dict[str, Any], field: str) -> list[tuple[str, float]]:
         score: Counter[str] = Counter()
@@ -188,6 +287,51 @@ class EmpiricalRiskModel:
 def build_projections() -> dict[str, Projection]:
     return {
         "full": lambda inp: input_key(inp),
+        "road_near_man_relkind_dist_ego_other": lambda inp: (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+            inp["ego vehicle speed"],
+            inp["other vehicle speed"],
+        ),
+        "road_near_man_relkind_dist_ego": lambda inp: (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+            inp["ego vehicle speed"],
+        ),
+        "road_near_relkind_dist_ego_other": lambda inp: (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+            inp["ego vehicle speed"],
+            inp["other vehicle speed"],
+        ),
+        "near_man_relkind_dist_ego_other": lambda inp: (
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+            inp["ego vehicle speed"],
+            inp["other vehicle speed"],
+        ),
+        "road_near_man_other": lambda inp: (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            inp["other vehicle speed"],
+        ),
+        "road_near_relkind_dist": lambda inp: (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+        ),
         "road_near_rel_ego_other": lambda inp: (
             inp["Road Layout"],
             inp["Nearby elements"],
@@ -264,3 +408,51 @@ def distance_bin(relative_position: Any) -> str:
     if value <= 50:
         return "<=50"
     return ">50"
+
+
+def confident_label(counter: Counter[str], *, min_count: int, min_ratio: float) -> str | None:
+    total = sum(counter.values())
+    if total < min_count or not counter:
+        return None
+    label, count = counter.most_common(1)[0]
+    return label if count / total >= min_ratio else None
+
+
+def ranked_counter(counter: Counter[str]) -> list[tuple[str, float]]:
+    total = sum(counter.values()) or 1
+    return [
+        (value, count / total)
+        for value, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:5]
+    ]
+
+
+def ftti_numeric_value(label: str) -> float:
+    text = str(label).strip()
+    if text in {"", "/"}:
+        return 0.0
+    if text.startswith(">"):
+        text = text[1:]
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def ftti_expected_label(ranked: list[tuple[str, float]]) -> str | None:
+    distribution = {
+        label: probability
+        for label, probability in ranked
+        if label != "/" and ftti_numeric_value(label) > 0
+    }
+    if not distribution:
+        return None
+    return min(
+        distribution,
+        key=lambda candidate: (
+            sum(
+                abs(ftti_numeric_value(candidate) - ftti_numeric_value(label)) * probability
+                for label, probability in distribution.items()
+            ),
+            ftti_numeric_value(candidate),
+        ),
+    )

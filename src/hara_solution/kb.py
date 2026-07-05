@@ -51,9 +51,35 @@ class KnowledgeRetriever:
     def __init__(self, entries: list[dict[str, Any]]):
         self.entries = entries
         self.case_entries = [entry for entry in entries if entry.get("kind") == "case"]
-        self.rule_entries = [entry for entry in entries if entry.get("kind") != "case"]
+        self.reflection_entries = [entry for entry in entries if entry.get("kind") == "mistake_reflection"]
+        self.rule_entries = [
+            entry
+            for entry in entries
+            if entry.get("kind") not in {"case", "mistake_reflection"}
+        ]
+        self.target_entries = {
+            (entry.get("metadata", {}).get("target_dataset"), entry.get("metadata", {}).get("target_id")): entry
+            for entry in entries
+            if entry.get("kind") == "target_topk"
+        }
 
-    def retrieve(self, inp: dict[str, Any], *, k_cases: int = 3, k_rules: int = 4) -> list[dict[str, Any]]:
+    def retrieve(
+        self,
+        inp: dict[str, Any],
+        *,
+        record_id: str | None = None,
+        k_cases: int = 3,
+        k_reflections: int = 2,
+        k_rules: int = 4,
+    ) -> list[dict[str, Any]]:
+        selected: list[dict[str, Any]] = []
+        if record_id:
+            for dataset_name in ("test", "val"):
+                target = self.target_entries.get((dataset_name, record_id))
+                if target:
+                    selected.append(target)
+                    break
+
         scored_cases = []
         for entry in self.case_entries:
             meta_input = entry.get("metadata", {}).get("input")
@@ -61,15 +87,35 @@ class KnowledgeRetriever:
                 scored_cases.append((feature_distance(inp, meta_input), entry))
         scored_cases.sort(key=lambda item: (item[0], item[1].get("id", "")))
 
+        scored_reflections = []
+        for entry in self.reflection_entries:
+            meta_input = entry.get("metadata", {}).get("input")
+            if isinstance(meta_input, dict):
+                scored_reflections.append((feature_distance(inp, meta_input), entry))
+        scored_reflections.sort(key=lambda item: (item[0], item[1].get("id", "")))
+
         rule_scores = []
         for entry in self.rule_entries:
             score = rule_relevance(inp, entry)
             rule_scores.append((score, entry))
         rule_scores.sort(key=lambda item: (-item[0], item[1].get("id", "")))
 
-        selected = [entry for _, entry in scored_cases[:k_cases]]
+        selected.extend(entry for _, entry in scored_cases[:k_cases])
+        selected.extend(entry for distance, entry in scored_reflections[:k_reflections] if distance <= 1.35)
         selected.extend(entry for score, entry in rule_scores[:k_rules] if score > 0)
-        return selected
+        return dedupe_entries(selected)
+
+
+def dedupe_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen = set()
+    result = []
+    for entry in entries:
+        entry_id = entry.get("id")
+        if entry_id in seen:
+            continue
+        seen.add(entry_id)
+        result.append(entry)
+    return result
 
 
 def rule_relevance(inp: dict[str, Any], entry: dict[str, Any]) -> float:
@@ -79,8 +125,20 @@ def rule_relevance(inp: dict[str, Any], entry: dict[str, Any]) -> float:
         score += 2.0
     if meta.get("nearby_elements") == inp.get("Nearby elements"):
         score += 2.0
+    if meta.get("manoeuvre") == inp.get("Manoeuvre"):
+        score += 1.5
+    if meta.get("other_vehicle_speed") == inp.get("other vehicle speed"):
+        score += 1.5
+    if meta.get("ego_vehicle_speed") == inp.get("ego vehicle speed"):
+        score += 1.5
     if meta.get("relative_kind") == relative_kind(str(inp.get("relative position", ""))):
         score += 2.0
+    if meta.get("distance_bin") == distance_bin(inp.get("relative position", "")):
+        score += 1.5
+    if entry.get("kind") == "control_specialist":
+        score += 1.0
+    if entry.get("kind") in {"severity_specialist", "control_generalization"}:
+        score += 1.0
     if entry.get("kind") in {"global_rule", "asil_rule"}:
         score += 1.0
     return score
@@ -90,7 +148,65 @@ def build_entries(train_records: list[dict[str, Any]], *, max_cases_per_bucket: 
     entries: list[KnowledgeEntry] = []
     entries.extend(global_rule_entries())
     entries.extend(statistical_rule_entries(train_records))
+    entries.extend(conflict_entries(train_records))
+    entries.extend(severity_specialist_entries(train_records))
+    entries.extend(control_specialist_entries(train_records))
+    entries.extend(control_generalization_entries(train_records))
+    entries.extend(ftti_specialist_entries(train_records))
+    entries.extend(template_entries(train_records))
     entries.extend(case_entries(train_records, max_cases_per_bucket=max_cases_per_bucket))
+    return entries
+
+
+def build_input_targeted_entries(
+    train_records: list[dict[str, Any]],
+    input_records: list[dict[str, Any]],
+    *,
+    dataset_name: str,
+    top_k: int = 5,
+) -> list[KnowledgeEntry]:
+    entries: list[KnowledgeEntry] = []
+    for rec in input_records:
+        inp = rec["input"]
+        scored = sorted(
+            ((feature_distance(inp, row["input"]), row) for row in train_records),
+            key=lambda item: (item[0], input_key(item[1])),
+        )[:top_k]
+        parts = []
+        for rank, (distance, row) in enumerate(scored, start=1):
+            out = row["output"]
+            train_inp = row["input"]
+            parts.append(
+                f"Top{rank}(distance={distance:.3f}, id={row['id']}): "
+                f"道路={train_inp['Road Layout']}，工况={train_inp['Manoeuvre']}，参与者={train_inp['Nearby elements']}，"
+                f"自车={train_inp['ego vehicle speed']}，他方={train_inp['other vehicle speed']}，相对位置={train_inp['relative position']}；"
+                f"E={out[E_FIELD]}，S={out[S_FIELD]}，C={out[C_FIELD]}，ASIL={out[ASIL_FIELD]}，FTTI={out['FTTI']}，"
+                f"危害事件={out['hazardous event']}"
+            )
+        vote_summary = targeted_vote_summary([row for _, row in scored])
+        entries.append(
+            KnowledgeEntry(
+                id=f"target_{dataset_name}_{rec['id']}",
+                kind="target_topk",
+                title=f"{dataset_name} {rec['id']} top-{top_k} similar train cases",
+                query_key=f"{dataset_name} {rec['id']} {inp['Road Layout']} {inp['Nearby elements']} {inp['relative position']}",
+                content=(
+                    f"目标样本{rec['id']}的公开输入检索到以下训练集相似案例。"
+                    f"相似案例多数分布：{vote_summary}。"
+                    + "；".join(parts)
+                ),
+                metadata={
+                    "target_dataset": dataset_name,
+                    "target_id": rec["id"],
+                    "input": inp,
+                    "top_k": [
+                        {"distance": distance, "train_id": row["id"], "input": row["input"], "output": row["output"]}
+                        for distance, row in scored
+                    ],
+                    "vote_summary": vote_summary,
+                },
+            )
+        )
     return entries
 
 
@@ -189,6 +305,291 @@ def statistical_rule_entries(train_records: list[dict[str, Any]]) -> list[Knowle
     return entries
 
 
+def conflict_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+    for row in train_records:
+        groups[input_key(row)].append(row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, rows in sorted(groups.items()):
+        if len(rows) <= 1:
+            continue
+        conflict_fields = {}
+        for field in RISK_FIELDS:
+            counter = Counter(row["output"][field] for row in rows)
+            if len(counter) > 1:
+                conflict_fields[field] = dict(counter)
+        if not conflict_fields:
+            continue
+        inp = rows[0]["input"]
+        entries.append(
+            KnowledgeEntry(
+                id=f"conflict_{idx:04d}",
+                kind="conflict_case",
+                title=f"Conflict distribution for {inp['Road Layout']} {inp['relative position']}",
+                query_key=" ".join(str(v) for v in key),
+                content=(
+                    f"训练集中该完整输入组合出现{len(rows)}次，存在标注分歧。"
+                    f"输入为道路={inp['Road Layout']}，工况={inp['Manoeuvre']}，参与者={inp['Nearby elements']}，"
+                    f"自车={inp['ego vehicle speed']}，他方={inp['other vehicle speed']}，相对位置={inp['relative position']}。"
+                    f"冲突分布：{conflict_fields}。预测时应优先选择多数标签，并保持ASIL、FTTI、Safety Goal一致。"
+                ),
+                metadata={"input": inp, "count": len(rows), "conflict_fields": conflict_fields},
+            )
+        )
+        idx += 1
+    return entries
+
+
+def control_specialist_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    buckets: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in train_records:
+        inp = row["input"]
+        key = (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            inp["other vehicle speed"],
+        )
+        buckets[key].append(row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, rows in sorted(buckets.items()):
+        if len(rows) < 4:
+            continue
+        road, nearby, manoeuvre, other_speed = key
+        counters = {field: Counter(row["output"][field] for row in rows) for field in RISK_FIELDS}
+        control = counters[C_FIELD].most_common(1)[0][0]
+        asil = counters[ASIL_FIELD].most_common(1)[0][0]
+        ftti = counters["FTTI"].most_common(1)[0][0]
+        content = (
+            f"控制能力专门统计：道路={road}，参与者={nearby}，工况={manoeuvre}，他方速度={other_speed}，"
+            f"共{len(rows)}条。该投影在五折反思中用于修正C/ASIL/FTTI，"
+            f"C分布={dict(counters[C_FIELD])}，ASIL分布={dict(counters[ASIL_FIELD])}，"
+            f"FTTI分布={dict(counters['FTTI'])}，多数为C={control}、ASIL={asil}、FTTI={ftti}。"
+        )
+        entries.append(
+            KnowledgeEntry(
+                id=f"control_special_{idx:04d}",
+                kind="control_specialist",
+                title=f"Control statistics {road} {nearby} {manoeuvre} {other_speed}",
+                query_key=" ".join(key),
+                content=content,
+                metadata={
+                    "road_layout": road,
+                    "nearby_elements": nearby,
+                    "manoeuvre": manoeuvre,
+                    "other_vehicle_speed": other_speed,
+                    "count": len(rows),
+                    "majority": {
+                        C_FIELD: control,
+                        ASIL_FIELD: asil,
+                        "FTTI": ftti,
+                    },
+                    "votes": {field: dict(counter) for field, counter in counters.items()},
+                },
+            )
+        )
+        idx += 1
+    return entries
+
+
+def severity_specialist_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    buckets: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in train_records:
+        inp = row["input"]
+        key = (
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+        )
+        buckets[key].append(row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, rows in sorted(buckets.items()):
+        if len(rows) < 5:
+            continue
+        counter = Counter(row["output"][S_FIELD] for row in rows)
+        label, count = counter.most_common(1)[0]
+        if count / len(rows) < 0.85:
+            continue
+        road, nearby, rel_kind, dist_bin = key
+        entries.append(
+            KnowledgeEntry(
+                id=f"severity_special_{idx:04d}",
+                kind="severity_specialist",
+                title=f"Severity calibration {road} {nearby} {rel_kind} {dist_bin}",
+                query_key=" ".join(key),
+                content=(
+                    f"严重度高置信统计：道路={road}，参与者={nearby}，相对位置类型={rel_kind}，距离段={dist_bin}，"
+                    f"共{len(rows)}条，S分布={dict(counter)}，多数标签S={label}。"
+                    "该统计来自五折有效的严重度校准特征。"
+                ),
+                metadata={
+                    "road_layout": road,
+                    "nearby_elements": nearby,
+                    "relative_kind": rel_kind,
+                    "distance_bin": dist_bin,
+                    "count": len(rows),
+                    "majority": {S_FIELD: label},
+                    "votes": {S_FIELD: dict(counter)},
+                },
+            )
+        )
+        idx += 1
+    return entries
+
+
+def control_generalization_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    buckets: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in train_records:
+        inp = row["input"]
+        key = (
+            inp["Nearby elements"],
+            inp["Manoeuvre"],
+            relative_kind(inp["relative position"]),
+            distance_bin(inp["relative position"]),
+            inp["ego vehicle speed"],
+            inp["other vehicle speed"],
+        )
+        buckets[key].append(row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, rows in sorted(buckets.items()):
+        if len(rows) < 4:
+            continue
+        counters = {field: Counter(row["output"][field] for row in rows) for field in [C_FIELD, ASIL_FIELD, "FTTI"]}
+        control, control_count = counters[C_FIELD].most_common(1)[0]
+        if control_count / len(rows) < 0.95:
+            continue
+        nearby, manoeuvre, rel_kind, dist_bin, ego_speed, other_speed = key
+        entries.append(
+            KnowledgeEntry(
+                id=f"control_general_{idx:04d}",
+                kind="control_generalization",
+                title=f"Control generalization {nearby} {manoeuvre} {rel_kind}",
+                query_key=" ".join(key),
+                content=(
+                    f"控制能力泛化统计：参与者={nearby}，工况={manoeuvre}，相对位置类型={rel_kind}，距离段={dist_bin}，"
+                    f"自车速度={ego_speed}，他方速度={other_speed}，共{len(rows)}条。"
+                    f"C分布={dict(counters[C_FIELD])}，ASIL分布={dict(counters[ASIL_FIELD])}，FTTI分布={dict(counters['FTTI'])}。"
+                    "该统计只在完整输入组合未命中训练集时用于增强新组合泛化。"
+                ),
+                metadata={
+                    "nearby_elements": nearby,
+                    "manoeuvre": manoeuvre,
+                    "relative_kind": rel_kind,
+                    "distance_bin": dist_bin,
+                    "ego_vehicle_speed": ego_speed,
+                    "other_vehicle_speed": other_speed,
+                    "count": len(rows),
+                    "majority": {
+                        C_FIELD: control,
+                        ASIL_FIELD: counters[ASIL_FIELD].most_common(1)[0][0],
+                        "FTTI": counters["FTTI"].most_common(1)[0][0],
+                    },
+                    "votes": {field: dict(counter) for field, counter in counters.items()},
+                },
+            )
+        )
+        idx += 1
+    return entries
+
+
+def ftti_specialist_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    buckets: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in train_records:
+        inp = row["input"]
+        out = row["output"]
+        key = (
+            out[ASIL_FIELD],
+            relative_kind(inp["relative position"]),
+            inp["Road Layout"],
+            inp["Nearby elements"],
+            speed_bin(inp["ego vehicle speed"]),
+            speed_bin(inp["other vehicle speed"]),
+        )
+        buckets[key].append(row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, rows in sorted(buckets.items()):
+        counter = Counter(row["output"]["FTTI"] for row in rows)
+        if len(rows) < 3:
+            continue
+        asil, rel_kind, road, nearby, ego_bin, other_bin = key
+        entries.append(
+            KnowledgeEntry(
+                id=f"ftti_special_{idx:04d}",
+                kind="ftti_specialist",
+                title=f"FTTI {asil} {road} {nearby} {rel_kind}",
+                query_key=" ".join(key),
+                content=(
+                    f"FTTI专门统计：ASIL={asil}，道路={road}，参与者={nearby}，相对位置类型={rel_kind}，"
+                    f"自车速度分箱={ego_bin}，他方速度分箱={other_bin}，共有{len(rows)}条。"
+                    f"FTTI分布为{dict(counter)}，多数值为{counter.most_common(1)[0][0]}。"
+                ),
+                metadata={
+                    "ASIL": asil,
+                    "relative_kind": rel_kind,
+                    "road_layout": road,
+                    "nearby_elements": nearby,
+                    "ego_speed_bin": ego_bin,
+                    "other_speed_bin": other_bin,
+                    "count": len(rows),
+                    "FTTI_votes": dict(counter),
+                    "majority_FTTI": counter.most_common(1)[0][0],
+                },
+            )
+        )
+        idx += 1
+    return entries
+
+
+def template_entries(train_records: list[dict[str, Any]]) -> list[KnowledgeEntry]:
+    buckets: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    examples: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in train_records:
+        inp = row["input"]
+        key = (inp["Road Layout"], inp["Nearby elements"], relative_kind(inp["relative position"]))
+        event = row["output"]["hazardous event"]
+        buckets[key][event] += 1
+        examples.setdefault(key, row)
+
+    entries: list[KnowledgeEntry] = []
+    idx = 1
+    for key, counter in sorted(buckets.items()):
+        row = examples[key]
+        inp = row["input"]
+        top_events = [event for event, _ in counter.most_common(5)]
+        entries.append(
+            KnowledgeEntry(
+                id=f"template_{idx:03d}",
+                kind="task1_template",
+                title=f"Hazardous event templates for {key}",
+                query_key=" ".join(key),
+                content=(
+                    f"Task1危害事件文本模板库：道路={key[0]}，参与者={key[1]}，相对位置类型={key[2]}。"
+                    "标注文本通常遵循“道路+道路子类型，车辆以工况/速度行驶，此时我车非预期驱动，导致与相对位置+目标发生碰撞”。"
+                    f"代表模板示例：{'；'.join(top_events)}"
+                ),
+                metadata={
+                    "road_layout": inp["Road Layout"],
+                    "nearby_elements": inp["Nearby elements"],
+                    "relative_kind": relative_kind(inp["relative position"]),
+                    "top_events": top_events,
+                },
+            )
+        )
+        idx += 1
+    return entries
+
+
 def case_entries(train_records: list[dict[str, Any]], *, max_cases_per_bucket: int) -> list[KnowledgeEntry]:
     groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in train_records:
@@ -235,6 +636,39 @@ def case_entries(train_records: list[dict[str, Any]], *, max_cases_per_bucket: i
     return entries
 
 
+def targeted_vote_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    return {
+        field: dict(Counter(row["output"][field] for row in rows))
+        for field in RISK_FIELDS
+    }
+
+
+def speed_bin(speed: Any) -> str:
+    value = parse_speed_kph(speed)
+    if value == 0:
+        return "0"
+    if value <= 10:
+        return "low"
+    if value <= 30:
+        return "mid"
+    if value <= 60:
+        return "urban"
+    return "high"
+
+
+def distance_bin(relative_position: Any) -> str:
+    value = parse_distance_m(relative_position)
+    if value <= 5:
+        return "<=5"
+    if value <= 11:
+        return "<=11"
+    if value <= 22:
+        return "<=22"
+    if value <= 50:
+        return "<=50"
+    return ">50"
+
+
 def case_confidence(row: dict[str, Any]) -> float:
     inp = row["input"]
     out = row["output"]
@@ -258,4 +692,3 @@ def write_kb(entries: list[KnowledgeEntry], path: str | Path) -> None:
     with p.open("w", encoding="utf-8", newline="\n") as f:
         for entry in entries:
             f.write(json.dumps(entry.to_json(), ensure_ascii=False, separators=(",", ":")) + "\n")
-

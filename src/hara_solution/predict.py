@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from .config import load_config
@@ -30,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--require-llm", action="store_true", help="Fail if the LLM API is unavailable or a call fails")
     parser.add_argument("--strict-output-only", action="store_true", help="Write only id and output")
     parser.add_argument("--knowledge-base", default="knowledge_base/knowledge_base.jsonl", help="Optional retrieval KB JSONL")
+    parser.add_argument(
+        "--reflection-base",
+        default="knowledge_base/mistake_reflections.jsonl",
+        help="Optional mistake reflection KB JSONL; set to empty string to disable",
+    )
     return parser
 
 
@@ -40,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     train_records = load_json(args.train)
     input_records = load_json(args.input)
     validate_records(train_records, require_output=True)
-    validate_records(input_records, require_output=True)
+    validate_records(input_records, require_output=False)
     if args.limit is not None:
         input_records = input_records[: args.limit]
 
@@ -73,13 +77,12 @@ def main(argv: list[str] | None = None) -> int:
         llm_every_record=not args.only_low_confidence_llm and config.llm_every_record,
         llm_update_labels=args.allow_llm_label_updates or config.llm_update_labels,
         require_llm_success=args.require_llm,
-        knowledge_retriever=load_retriever(args.knowledge_base),
+        knowledge_retriever=load_retriever(args.knowledge_base, args.reflection_base),
     )
 
     print(
         f"Loaded train={len(train_records)} input={len(input_records)} pending={len(pending)} "
-        f"llm={'on' if llm_client and llm_client.available else 'off'}",
-        file=sys.stderr,
+        f"llm={'on' if llm_client and llm_client.available else 'off'}"
     )
 
     if not pending:
@@ -87,21 +90,36 @@ def main(argv: list[str] | None = None) -> int:
 
     max_workers = max(1, int(os.getenv("HARA_MAX_WORKERS", str(config.max_workers))))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(predictor.predict_one, row) for row in pending]
-        for future in futures:
-            prediction = future.result()
+        future_to_id = {executor.submit(predictor.predict_one, row): row.get("id") for row in pending}
+        failed_ids: list[Any] = []
+        for completed, future in enumerate(as_completed(future_to_id), start=1):
+            try:
+                prediction = future.result()
+            except Exception as exc:
+                failed_id = future_to_id[future]
+                failed_ids.append(failed_id)
+                print(f"Failed record {failed_id}: {exc}")
+                continue
             row: dict[str, Any] = predictor.strict_record(prediction) if args.strict_output_only else prediction
             append_jsonl(output_path, [row])
+            if completed % 50 == 0 or completed == len(future_to_id):
+                print(f"Progress: {completed}/{len(future_to_id)} completed")
 
-    print(f"Wrote {len(pending)} records to {output_path}", file=sys.stderr)
+    if failed_ids:
+        raise RuntimeError(f"{len(failed_ids)} records failed: {failed_ids[:20]}")
+
+    print(f"Wrote {len(pending)} records to {output_path}")
     return 0
 
 
-def load_retriever(path: str) -> KnowledgeRetriever | None:
-    kb_path = Path(path)
-    if not kb_path.exists():
-        return None
-    entries = load_kb(kb_path)
+def load_retriever(path: str, reflection_path: str = "") -> KnowledgeRetriever | None:
+    entries: list[dict[str, Any]] = []
+    for raw_path in [path, reflection_path]:
+        if not raw_path:
+            continue
+        kb_path = Path(raw_path)
+        if kb_path.exists():
+            entries.extend(load_kb(kb_path))
     return KnowledgeRetriever(entries) if entries else None
 
 
