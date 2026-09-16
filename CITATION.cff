@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "Please cite this repository when using the SAGE-HARA implementation."
+type: software
+title: "SAGE-HARA: Structured Assessment with Grounded Explanations for HARA"
+authors:
+  - family-names: Ge
+    given-names: Mengxuan
+  - family-names: Han
+    given-names: Nijia
+  - family-names: Wang
+    given-names: Shuihua
+repository-code: "https://github.com/suuqilayyy/AutoHARA-CCL2026"

@@ -7,21 +7,26 @@ param(
   [switch]$AllowLLMLabelUpdates,
   [string]$KnowledgeBase = "knowledge_base\knowledge_base.jsonl",
   [string]$ReflectionBase = "knowledge_base\mistake_reflections.jsonl",
-  [switch]$Force
+  [switch]$Force,
+  [string]$TrainPath = "",
+  [string]$InputPath = "",
+  [string]$Python = "python",
+  [int]$Limit = 0
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common.ps1")
 $env:PYTHONPATH = Join-Path $root "src"
 
 $argsList = @(
   "-m", "hara_solution.predict",
-  "--train", (Join-Path $root "..\train.json"),
-  "--input", (Join-Path $root "..\test.json"),
-  "--output", (Join-Path $root $Output),
+  "--train", (Resolve-HaraDataPath $root "train.json" $TrainPath),
+  "--input", (Resolve-HaraDataPath $root "test.json" $InputPath),
+  "--output", (Resolve-HaraRepoPath $root $Output),
   "--config", (Join-Path $root "configs\default.yaml"),
-  "--knowledge-base", (Join-Path $root $KnowledgeBase),
-  "--reflection-base", (Join-Path $root $ReflectionBase)
+  "--knowledge-base", (Resolve-HaraRepoPath $root $KnowledgeBase),
+  "--reflection-base", (Resolve-HaraRepoPath $root $ReflectionBase)
 )
 
 if ($StrictOutputOnly) { $argsList += "--strict-output-only" }
@@ -30,5 +35,7 @@ if ($RequireLLM) { $argsList += "--require-llm" }
 if ($OnlyLowConfidenceLLM) { $argsList += "--only-low-confidence-llm" }
 if ($AllowLLMLabelUpdates) { $argsList += "--allow-llm-label-updates" }
 if ($Force) { $argsList += "--force" }
+if ($Limit -gt 0) { $argsList += @("--limit", "$Limit") }
 
-python @argsList
+& $Python @argsList
+if ($LASTEXITCODE -ne 0) { throw "Prediction failed (exit $LASTEXITCODE)." }

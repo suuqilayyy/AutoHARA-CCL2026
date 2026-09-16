@@ -4,9 +4,27 @@
 !.env.example
 
 # Outputs
-outputs/*.jsonl
+outputs/*
 !outputs/test_predictions.jsonl
+!outputs/README.md
 outputs/llm_cache.jsonl
+
+# Official data and per-run predictions stay local.
+data/*
+!data/README.md
+experiments/results/**/predictions/
+experiments/results/**/folds.json
+
+# LaTeX build files; paper/camera_ready/main.pdf is the publication artifact.
+paper/camera_ready/
+paper/**/*.aux
+paper/**/*.bbl
+paper/**/*.blg
+paper/**/*.fdb_latexmk
+paper/**/*.fls
+paper/**/*.log
+paper/**/*.out
+paper/**/*.synctex.gz
 
 # Python cache & build
 __pycache__/
@@ -37,4 +55,3 @@ env/
 # System files
 .DS_Store
 Thumbs.db
-

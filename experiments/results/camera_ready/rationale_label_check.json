@@ -1,0 +1,11 @@
+{
+  "scope": "string-level consistency of five labels in the final sentence",
+  "semantic_validation": false,
+  "gold_accuracy_evaluation": false,
+  "records_checked": 1000,
+  "issue_count": 0,
+  "passed": true,
+  "issues": [],
+  "prediction_file_name": "test_predictions.jsonl",
+  "prediction_sha256": "20b31a5bc88d36b958aa9dce5dfbf9a644c7e7cab95a66b11e2eae4a5f745a38"
+}
